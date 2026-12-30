@@ -1,0 +1,124 @@
+# Baut das LLM-Knoten-Image fuer das SM-T575 (nixosConfigurations.sm-t575-llm).
+# Startet bei jedem Push auf den Branch llm-node.
+name: t575-llm-build
+
+on:
+  push:
+    branches: [llm-node]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t575-llm-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      # Zuerst nur auswerten: Fehler in der Konfiguration fallen so nach
+      # Sekunden auf und nicht erst nach dem Kernel-Build.
+      - name: Evaluate configuration
+        id: eval
+        run: |
+          set -euo pipefail
+          nix eval --raw .#nixosConfigurations.sm-t575-llm.config.system.build.toplevel.drvPath; echo
+          CFG=.#nixosConfigurations.sm-t575-llm.config
+          test "$(nix eval --raw "$CFG.fileSystems.\"/\".device")" = "/dev/disk/by-label/nixos-t575-llm"
+          nix eval --raw "$CFG.systemd.services.llama-cpp.serviceConfig.ExecStart" | tee execstart.txt; echo
+          grep -q -- '--no-repack' execstart.txt
+          grep -q -- '--threads 4' execstart.txt
+          KERNEL=$(basename "$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.drvPath)" | cut -d- -f1)
+          USB=$(basename "$(nix eval --raw .#packages.aarch64-linux.gtactive3-usb-prep.drvPath)" | cut -d- -f1)
+          echo "key=t575-nix-custom-aarch64-$KERNEL-$USB" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          df -h /
+
+      - name: Restore kernel cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nix-kernel-cache
+          key: ${{ steps.eval.outputs.key }}
+
+      - name: Import cached kernel
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: xargs -a "$RUNNER_TEMP/nix-kernel-cache/store-paths.txt" nix copy --no-check-sigs --from "file://$RUNNER_TEMP/nix-kernel-cache"
+
+      - name: Build kernel and modules
+        run: |
+          set -euo pipefail
+          nix build --print-build-logs --no-link --print-out-paths \
+            .#packages.aarch64-linux.kernel-exynos9810 \
+            .#packages.aarch64-linux.kernel-exynos9810.modules \
+            .#packages.aarch64-linux.gtactive3-usb-prep > "$RUNNER_TEMP/store-paths.txt"
+          cat "$RUNNER_TEMP/store-paths.txt"
+
+      - name: Export kernel for the cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/nix-kernel-cache"
+          mkdir -p "$DIR"
+          cp "$RUNNER_TEMP/store-paths.txt" "$DIR/"
+          xargs -a "$DIR/store-paths.txt" nix copy --to "file://$DIR?compression=zstd"
+
+      - name: Save kernel cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nix-kernel-cache
+          key: ${{ steps.eval.outputs.key }}
+
+      - name: Build system, boot bundle and image
+        run: |
+          set -euo pipefail
+          nix build --print-build-logs -o result-efi .#packages.aarch64-linux.efi-boot-bundle-sm-t575-llm
+          nix build --print-build-logs -o result-rootfs .#packages.aarch64-linux.rootfs-sm-t575-llm-ext4
+
+      # Der Rechner ist auch ARM64: der Server aus dem Image laesst sich
+      # deshalb hier schon starten, und das Dateisystem wird geprueft.
+      - name: Check the result
+        run: |
+          set -euo pipefail
+          IMG=$(readlink -f result-rootfs)
+          /usr/sbin/e2fsck -fn "$IMG"
+          test "$(/usr/sbin/e2label "$IMG")" = "nixos-t575-llm"
+          BIN=$(cut -d' ' -f1 execstart.txt)
+          "$BIN" --version
+          "$BIN" --help | grep -q -- '--no-repack'
+          /usr/sbin/debugfs -R "stat $BIN" "$IMG" 2>/dev/null | grep -q 'Type: regular'
+          cat result-efi/loader/entries/duranium-nixos-llm.conf
+          (cd result-efi && sha256sum -c SHA256SUMS)
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir artifacts
+          tar -C "$(readlink -f result-efi)" -cf - . | zstd -T0 -9 -o artifacts/t575-llm-efi-bundle.tar.zst
+          zstd -T0 -9 -c "$(readlink -f result-rootfs)" > artifacts/t575-llm-rootfs-ext4.img.zst
+          {
+            echo "git_sha=$GITHUB_SHA"
+            echo "toplevel=$(nix eval --raw .#packages.aarch64-linux.toplevel-sm-t575-llm)"
+            echo "hardware_boot_verified=false"
+          } > artifacts/BUILD-MANIFEST.txt
+          (cd artifacts && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .)
+          ls -l artifacts; cat artifacts/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t575-llm-image
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30

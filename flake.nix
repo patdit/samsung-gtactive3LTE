@@ -100,6 +100,13 @@
       smT575 = mkDeviceSystemWithKernel exynos9810Kernel ./nix/modules/devices/sm-t575.nix;
       smT570 = mkDeviceSystemWithKernel exynos9810Kernel ./nix/modules/devices/sm-t570.nix;
       smT575HwExp = mkDeviceSystemWithKernel exynos9810KernelHwExp ./nix/modules/devices/sm-t575-hw-exp.nix;
+      # Headless LLM node: SM-T575 baseline plus llama-server.
+      smT575Llm = mkDeviceSystemWithKernel exynos9810Kernel {
+        imports = [
+          ./nix/modules/devices/sm-t575.nix
+          ./nix/modules/profiles/llm-node.nix
+        ];
+      };
 
       rootfsSmT575Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575;
@@ -130,6 +137,17 @@
         entryTitle = "Duranium NixOS HW-Exp (SM-T575 USB Host/OTG)";
         dtbVariant = "gtactive3-otg";
       };
+
+      rootfsSmT575LlmExt4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
+        nixosSystem = smT575Llm;
+        label = smT575Llm.config.duranium.boot.rootLabel;
+        imageSizeMiB = 4096;
+      };
+
+      efiBootBundleSmT575Llm = pkgsAarch64.callPackage ./nix/pkgs/efi-boot-bundle {
+        nixosSystem = smT575Llm;
+        inherit (smT575Llm.config.duranium.boot) entryName entryTitle dtbVariant;
+      };
     in
     {
       nixosModules = {
@@ -148,6 +166,7 @@
       nixosConfigurations = {
         sm-t575 = smT575;
         sm-t575-hw-exp = smT575HwExp;
+        sm-t575-llm = smT575Llm;
         # Future SM-T570 (Wi-Fi) configuration sharing common/SoC/device modules.
         sm-t570 = smT570;
       };
@@ -180,6 +199,9 @@
         initrd-sm-t575-hw-exp = smT575HwExp.config.system.build.initialRamdisk;
         efi-boot-bundle-sm-t575-hw-exp = efiBootBundleSmT575HwExp;
         rootfs-sm-t575-hw-exp-ext4 = rootfsSmT575HwExpExt4;
+        toplevel-sm-t575-llm = smT575Llm.config.system.build.toplevel;
+        efi-boot-bundle-sm-t575-llm = efiBootBundleSmT575Llm;
+        rootfs-sm-t575-llm-ext4 = rootfsSmT575LlmExt4;
       };
 
       # Lightweight pure-evaluation checks (no full ARM64 build required).
